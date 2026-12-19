@@ -621,6 +621,67 @@ def publish_results(result, output, output_date):
     return destination
 
 
+def summarize_and_publish(
+    client, entries, run, manifest, args, transcription, output_date
+):
+    result_key = digest(
+        {
+            "entries": entries,
+            "transcription_model": transcription["transcription_model"],
+            "language": transcription["language"],
+            "model": args.summary_model,
+            "limit": args.summary_chars,
+            "prompt": SUMMARY_PROMPT,
+            "version": VERSION,
+        }
+    )[:24]
+    result = run / "results" / result_key
+    save_json(
+        result / "configuration.json",
+        {
+            **transcription,
+            "summary_model": args.summary_model,
+            "summary_chars": args.summary_chars,
+            "version": VERSION,
+        },
+    )
+    save_json(result / "transcript.json", entries)
+    print(f"Transcript: {result / 'transcript.json'}", flush=True)
+    if not entries:
+        raise RuntimeError("Transcription returned no text; no summary generated.")
+    print("Summarizing all tracks...", flush=True)
+    minutes = summarize(client, entries, run, args.summary_model, args.summary_chars)
+    save_json(result / "minutes.json", minutes.model_dump())
+    (result / "會議摘要.md").write_text(
+        render(minutes, entries, manifest), encoding="utf-8"
+    )
+    (result / "待辦事項.md").write_text(render_actions(minutes), encoding="utf-8")
+    (result / "逐字稿.md").write_text(render_transcript(entries), encoding="utf-8")
+    return publish_results(result, args.output.resolve(), output_date)
+
+
+def load_transcript(path: Path, args):
+    transcript = path.resolve()
+    entries = read_json(transcript)
+    if not isinstance(entries, list):
+        raise ValueError(f"Not a transcript.json entry list: {transcript}")
+    result = transcript.parent
+    run = result.parent.parent if result.parent.name == "results" else result
+    configuration_path = result / "configuration.json"
+    configuration = (
+        read_json(configuration_path) if configuration_path.is_file() else {}
+    )
+    manifest_path = run / "manifest.json"
+    manifest = read_json(manifest_path) if manifest_path.is_file() else None
+    transcription = {
+        "transcription_model": configuration.get(
+            "transcription_model", args.transcription_model
+        ),
+        "language": configuration.get("language", args.language),
+    }
+    return entries, run, manifest, transcription
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -634,10 +695,16 @@ def parser():
         type=date.fromisoformat,
         help="Output folder date YYYY-MM-DD; defaults to today's date in Taiwan.",
     )
-    p.add_argument(
+    stage = p.add_mutually_exclusive_group()
+    stage.add_argument(
         "--prepare-only",
         action="store_true",
         help="Local VAD/compression only; no API key or uploads.",
+    )
+    stage.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="Input is one transcript.json from a previous run; resume summary only.",
     )
     p.add_argument(
         "--offsets",
@@ -702,6 +769,24 @@ def main(argv=None):
         )
     if args.summary_chars < 4000:
         p.error("--summary-chars must be at least 4000.")
+    if args.summary_only:
+        if len(args.inputs) != 1 or not Path(args.inputs[0]).is_file():
+            p.error("--summary-only takes exactly one existing transcript.json.")
+        if not os.environ.get("OPENAI_API_KEY", "").strip():
+            raise RuntimeError(
+                "Set OPENAI_API_KEY in the environment or .env beside this script."
+            )
+        entries, run, manifest, transcription = load_transcript(
+            Path(args.inputs[0]), args
+        )
+        from openai import OpenAI
+
+        with OpenAI(timeout=180.0, max_retries=3) as client:
+            destination = summarize_and_publish(
+                client, entries, run, manifest, args, transcription, output_date
+            )
+        print(f"Done: {destination / '會議摘要.md'}")
+        return 0
     paths = discover(args.inputs)
     offsets = args.offsets if args.offsets is not None else [0.0] * len(paths)
     if len(offsets) != len(paths) or any(
@@ -735,43 +820,14 @@ def main(argv=None):
         entries = transcribe(
             client, run, manifest, args.transcription_model, args.language
         )
-        result_key = digest(
-            {
-                "entries": entries,
-                "transcription_model": args.transcription_model,
-                "language": args.language,
-                "model": args.summary_model,
-                "limit": args.summary_chars,
-                "prompt": SUMMARY_PROMPT,
-                "version": VERSION,
-            }
-        )[:24]
-        result = run / "results" / result_key
-        save_json(
-            result / "configuration.json",
-            {
-                "transcription_model": args.transcription_model,
-                "summary_model": args.summary_model,
-                "language": args.language,
-                "summary_chars": args.summary_chars,
-                "version": VERSION,
-            },
+        transcription = {
+            "transcription_model": args.transcription_model,
+            "language": args.language,
+        }
+        destination = summarize_and_publish(
+            client, entries, run, manifest, args, transcription, output_date
         )
-        save_json(result / "transcript.json", entries)
-        if not entries:
-            raise RuntimeError("Transcription returned no text; no summary generated.")
-        print("Summarizing all tracks...", flush=True)
-        minutes = summarize(
-            client, entries, run, args.summary_model, args.summary_chars
-        )
-        save_json(result / "minutes.json", minutes.model_dump())
-        (result / "會議摘要.md").write_text(
-            render(minutes, entries, manifest), encoding="utf-8"
-        )
-        (result / "待辦事項.md").write_text(render_actions(minutes), encoding="utf-8")
-        (result / "逐字稿.md").write_text(render_transcript(entries), encoding="utf-8")
-        destination = publish_results(result, args.output.resolve(), output_date)
-        print(f"Done: {destination / '會議摘要.md'}")
+    print(f"Done: {destination / '會議摘要.md'}")
     return 0
 
 

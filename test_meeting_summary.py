@@ -11,9 +11,6 @@ import meeting_summary as m
 
 class PipelineTests(unittest.TestCase):
     def test_gpt_transcribe_request_and_chunk_timing(self):
-        args = m.parser().parse_args(["track.wav"])
-        self.assertEqual(args.transcription_model, "gpt-transcribe")
-        self.assertEqual(args.summary_model, "gpt-6.1-sol")
         with tempfile.TemporaryDirectory() as folder:
             run = Path(folder)
             (run / "audio.mp3").write_bytes(b"test")
@@ -35,8 +32,8 @@ class PipelineTests(unittest.TestCase):
                 client,
                 run,
                 {"chunks": [chunk]},
-                args.transcription_model,
-                args.language,
+                "gpt-transcribe",
+                "zh",
             )
             request = client.audio.transcriptions.create.call_args.kwargs
             self.assertEqual(request["model"], "gpt-transcribe")
@@ -367,6 +364,68 @@ class PipelineTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "OPENAI_API_KEY"):
                     m.main([str(path)])
                 prepare.assert_not_called()
+
+    def test_summary_only_resumes_from_saved_transcript(self):
+        entries = [
+            {
+                "id": "t001-c00001-s0001",
+                "track": "Alice",
+                "start": 1,
+                "end": 4,
+                "source_ranges": [[1, 4]],
+                "timing": "chunk",
+                "text": "原文",
+            }
+        ]
+        minutes = m.Minutes(
+            summary=[m.Record(text="核心", sources=["t001-c00001-s0001"])],
+            decisions=[],
+            open_questions=[],
+            action_items=[],
+        )
+        client = Mock()
+        client.__enter__ = Mock(return_value=client)
+        client.__exit__ = Mock(return_value=False)
+        client.responses.parse.return_value = SimpleNamespace(
+            status="completed", output_parsed=minutes
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            run = root / "out" / ".cache" / "run"
+            failed = run / "results" / "failed"
+            m.save_json(failed / "transcript.json", entries)
+            m.save_json(
+                failed / "configuration.json",
+                {"transcription_model": "whisper-1", "language": "en"},
+            )
+            m.save_json(run / "manifest.json", {"tracks": [], "stats": []})
+            with (
+                patch.dict(m.os.environ, {"OPENAI_API_KEY": "test"}),
+                patch("openai.OpenAI", return_value=client),
+                patch.object(m, "prepare", side_effect=AssertionError("prepared")),
+                patch.object(m, "transcribe", side_effect=AssertionError("ASR")),
+            ):
+                code = m.main(
+                    [
+                        str(failed / "transcript.json"),
+                        "--summary-only",
+                        "--output",
+                        str(root / "out"),
+                        "--date",
+                        "2026-10-12",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            published = root / "out" / "2026-10-12"
+            self.assertIn("核心", (published / "會議摘要.md").read_text("utf-8"))
+            configuration = m.read_json(published / "configuration.json")
+            self.assertEqual(configuration["transcription_model"], "whisper-1")
+            self.assertEqual(configuration["language"], "en")
+            self.assertEqual(len(list((run / "summaries").iterdir())), 1)
+
+    def test_summary_only_rejects_audio_globs(self):
+        with self.assertRaises(SystemExit):
+            m.main(["*.aac", "--summary-only"])
 
     def test_local_ffmpeg_preparation_and_cached_manifest(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -25,6 +25,9 @@ Set `OPENAI_API_KEY` in your environment or a `.env` file beside
 # Transcribe and summarize one meeting (uploads audio and text to OpenAI).
 .\.venv\Scripts\python.exe meeting_summary.py "*.aac"
 
+# Retry only the summary from a saved transcript (path is printed as "Transcript:").
+.\.venv\Scripts\python.exe meeting_summary.py output\.cache\<run>\results\<result>\transcript.json --summary-only
+
 # Show all options.
 .\.venv\Scripts\python.exe meeting_summary.py --help
 ```
